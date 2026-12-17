@@ -7,7 +7,7 @@ use super::queue::{QueueRx, QueueTx};
 use crate::buffer::{Buf, BufferPool, TmpBuf};
 use crate::crypto::{Aad, Iv, Nonce};
 use crate::dtls12::context::{AuthMode, CryptoContext};
-use crate::dtls12::incoming::{Incoming, Record, RecordHandler};
+use crate::dtls12::incoming::{Incoming, IncomingPool, Record, RecordHandler};
 use crate::dtls12::message::{Body, HashAlgorithm, Header, MessageType, ProtocolVersion, Sequence};
 use crate::dtls12::message::{ContentType, DTLSRecord, Dtls12CipherSuite, Handshake};
 use crate::error::bounded_error_len;
@@ -26,6 +26,7 @@ pub struct Engine {
 
     /// Pool of buffers
     buffers_free: BufferPool,
+    incoming_pool: IncomingPool,
 
     /// Counters for sending DTLSRecord during epoch 0.
     ///
@@ -139,6 +140,7 @@ impl Engine {
             config,
             rng,
             buffers_free,
+            incoming_pool: IncomingPool::default(),
             sequence_epoch_0: Sequence::new(0),
             sequence_epoch_n: Sequence::new(1),
             queue_rx: QueueRx::new(),
@@ -414,9 +416,7 @@ impl Engine {
     }
 
     fn recycle_incoming(&mut self, incoming: Incoming) {
-        for record in incoming.into_records() {
-            self.push_buffer(record.into_buffer());
-        }
+        self.incoming_pool.recycle(incoming, &mut self.buffers_free);
     }
 
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
@@ -508,9 +508,7 @@ impl Engine {
 
             if fully_handled {
                 let incoming = self.queue_rx.pop_front().unwrap();
-                incoming
-                    .into_records()
-                    .for_each(|r| self.buffers_free.push(r.into_buffer()));
+                self.recycle_incoming(incoming);
             } else {
                 break;
             }
@@ -532,6 +530,7 @@ impl Engine {
             .expect("queue front checked above");
         let len = p.len();
         buf[..len].copy_from_slice(&p);
+        self.buffers_free.push(p);
 
         PollOutput::Data(&buf[..len])
     }
@@ -1286,6 +1285,10 @@ impl Engine {
 }
 
 impl RecordHandler for Engine {
+    fn incoming_pool(&mut self) -> &mut IncomingPool {
+        &mut self.incoming_pool
+    }
+
     fn pop_buffer(&mut self) -> Buf {
         Engine::pop_buffer(self)
     }

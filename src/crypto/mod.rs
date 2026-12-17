@@ -35,8 +35,9 @@ pub use crate::buffer::{Buf, TmpBuf};
 // This allows users to do: use dimpl::crypto::{CryptoProvider, SupportedDtls12CipherSuite, ...};
 pub use provider::{
     ActiveKeyExchange, Cipher, CryptoProvider, CryptoSafe, GeneratedSigningKey, HashContext,
-    HashProvider, HmacProvider, KeyProvider, SecureRandom, SignatureVerifier, SigningKey,
-    SupportedDtls12CipherSuite, SupportedDtls13CipherSuite, SupportedKxGroup, check_verify_scheme,
+    HashProvider, HmacProvider, KeyProvider, RecordNumberCipher, SecureRandom, SignatureVerifier,
+    SigningKey, SupportedDtls12CipherSuite, SupportedDtls13CipherSuite, SupportedKxGroup,
+    check_verify_scheme,
 };
 #[cfg(feature = "_crypto-common")]
 pub use provider::{OID_P256, OID_P384, cert_named_group};

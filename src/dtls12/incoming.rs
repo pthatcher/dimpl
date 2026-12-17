@@ -17,6 +17,42 @@ pub struct Incoming {
     records: Box<Records>,
 }
 
+/// Reuse boxed parse metadata without enlarging records passed between queues.
+#[derive(Default)]
+#[allow(clippy::vec_box)]
+pub struct IncomingPool {
+    records: Vec<Box<ParsedRecord>>,
+    datagrams: Vec<Box<Records>>,
+}
+
+impl IncomingPool {
+    fn record(&mut self, parsed: ParsedRecord) -> Box<ParsedRecord> {
+        if let Some(mut slot) = self.records.pop() {
+            *slot = parsed;
+            slot
+        } else {
+            Box::new(parsed)
+        }
+    }
+
+    fn datagram(&mut self, records: Records) -> Box<Records> {
+        if let Some(mut slot) = self.datagrams.pop() {
+            *slot = records;
+            slot
+        } else {
+            Box::new(records)
+        }
+    }
+
+    pub fn recycle(&mut self, mut incoming: Incoming, buffers: &mut crate::buffer::BufferPool) {
+        for record in incoming.records.records.drain(..) {
+            buffers.push(record.buffer);
+            self.records.push(record.parsed);
+        }
+        self.datagrams.push(incoming.records);
+    }
+}
+
 impl Incoming {
     pub fn records(&self) -> &Records {
         &self.records
@@ -55,7 +91,7 @@ impl Incoming {
             return Ok(None);
         }
 
-        let records = Box::new(records);
+        let records = decrypt.incoming_pool().datagram(records);
 
         Ok(Some(Incoming { records }))
     }
@@ -76,7 +112,7 @@ impl Records {
         let mut parsed_records: ArrayVec<Record, 8> = ArrayVec::new();
         if let Err(error) = Self::parse_records(packet, decrypt, cs, &mut parsed_records) {
             for record in parsed_records {
-                decrypt.push_buffer(record.into_buffer());
+                decrypt.recycle_record(record);
             }
             return Err(error);
         }
@@ -118,7 +154,7 @@ impl Records {
             let record = Record::parse(record_slice, decrypt, cs)?;
             if let Some(record) = record {
                 if let Err(error) = parsed_records.try_push(record) {
-                    decrypt.push_buffer(error.element().into_buffer());
+                    decrypt.recycle_record(error.element());
                     return Err(InternalError::too_many_records());
                 }
             } else {
@@ -220,7 +256,10 @@ impl Record {
         buffer.extend_from_slice(record_slice);
 
         match Self::parse_buffer(&mut buffer, decrypt, cs) {
-            Ok(Some(parsed)) => Ok(Some(Record { buffer, parsed })),
+            Ok(Some(parsed)) => {
+                let parsed = decrypt.incoming_pool().record(parsed);
+                Ok(Some(Record { buffer, parsed }))
+            }
             result => {
                 decrypt.push_buffer(buffer);
                 result.map(|_| None)
@@ -232,7 +271,7 @@ impl Record {
         buffer: &mut Buf,
         decrypt: &mut dyn RecordHandler,
         cs: Option<Dtls12CipherSuite>,
-    ) -> Result<Option<Box<ParsedRecord>>, InternalError> {
+    ) -> Result<Option<ParsedRecord>, InternalError> {
         let parsed = match ParsedRecord::parse(buffer, cs, 0, false) {
             Ok(p) => p,
             Err(e) => {
@@ -250,7 +289,6 @@ impl Record {
         {
             return Ok(None);
         }
-        let parsed = Box::new(parsed);
 
         // A coalesced datagram may contain CCS followed by protected Finished.
         // Stage ciphertext opaquely until the state machine processes that CCS;
@@ -316,7 +354,6 @@ impl Record {
         buffer[12] = new_len as u8;
 
         let parsed = ParsedRecord::parse(buffer, cs, explicit_nonce_len, true)?;
-        let parsed = Box::new(parsed);
 
         Ok(Some(parsed))
     }
@@ -396,6 +433,11 @@ impl ParsedRecord {
 /// to acquire buffers, decrypt records, classify control records, and queue only the records that
 /// should survive into `Incoming`.
 pub trait RecordHandler {
+    fn incoming_pool(&mut self) -> &mut IncomingPool;
+    fn recycle_record(&mut self, record: Record) {
+        self.incoming_pool().records.push(record.parsed);
+        self.push_buffer(record.buffer);
+    }
     /// Acquire an empty buffer whose allocation can be reused for a record.
     fn pop_buffer(&mut self) -> Buf;
     /// Recycle a buffer when parsing fails or silently discards a record.
@@ -502,6 +544,7 @@ mod tests {
 
     #[derive(Default)]
     struct TestHandler {
+        incoming_pool: IncomingPool,
         buffers: BufferPool,
         buffers_acquired: usize,
         buffers_returned: usize,
@@ -510,6 +553,10 @@ mod tests {
     }
 
     impl RecordHandler for TestHandler {
+        fn incoming_pool(&mut self) -> &mut IncomingPool {
+            &mut self.incoming_pool
+        }
+
         fn pop_buffer(&mut self) -> Buf {
             self.buffers_acquired += 1;
             self.buffers.pop()

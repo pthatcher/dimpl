@@ -199,6 +199,12 @@ pub trait Cipher: CryptoSafe {
     ) -> Result<(), CryptoError>;
 }
 
+/// Keyed record-number protection for DTLS 1.3 (RFC 9147 Section 4.2.3).
+pub trait RecordNumberCipher: CryptoSafe {
+    /// Compute the mask XORed over the one or two sequence-number bytes.
+    fn mask(&self, sample: &[u8; 16]) -> [u8; 2];
+}
+
 /// Stateful hash context for incremental hashing.
 pub trait HashContext: CryptoSafe {
     /// Update the hash with new data.
@@ -515,6 +521,18 @@ pub trait SupportedDtls13CipherSuite: CryptoSafe {
 
     /// Create a cipher instance with the given key.
     fn create_cipher(&self, key: &[u8]) -> Result<Box<dyn Cipher>, CryptoError>;
+
+    /// Prepare reusable record-number protection for an epoch.
+    ///
+    /// Providers can cache their key schedule here to avoid per-record setup.
+    /// Returning `None` uses [`Self::encrypt_sn`] instead, preserving compatibility
+    /// with providers that implement only the original stateless interface.
+    fn create_record_number_cipher(
+        &self,
+        _sn_key: &[u8],
+    ) -> Result<Option<Box<dyn RecordNumberCipher>>, CryptoError> {
+        Ok(None)
+    }
 
     /// Compute a mask for record number encryption (RFC 9147 Section 4.2.3).
     ///

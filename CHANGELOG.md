@@ -1,5 +1,7 @@
 # Unreleased
 
+  * Reuse transmit buffers and boxed receive metadata for allocation-free steady-state records
+  * Cache DTLS 1.3 record-number protection keys with a compatible provider opt-in
   * Pace repeated DTLS 1.3 handshake ACKs after packet loss #228
   * Generate self-signed certificates via crypto provider (breaking) #225
   * Fix DTLS 1.3 panic when a handshake flight needs more than 12 records #224
