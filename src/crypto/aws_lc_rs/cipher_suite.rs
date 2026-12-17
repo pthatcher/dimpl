@@ -5,7 +5,9 @@ use aws_lc_rs::aead::{AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305, UnboundKey};
 use aws_lc_rs::aead::{Aad as AwsAad, LessSafeKey, Nonce as AwsNonce};
 use aws_lc_rs::cipher::{self as aws_cipher, AES_128, AES_256, EncryptingKey, UnboundCipherKey};
 
-use super::super::{Cipher, SupportedDtls12CipherSuite, SupportedDtls13CipherSuite};
+use super::super::{
+    Cipher, RecordNumberCipher, SupportedDtls12CipherSuite, SupportedDtls13CipherSuite,
+};
 use crate::buffer::{Buf, TmpBuf};
 use crate::crypto::{Aad, Nonce};
 use crate::dtls12::message::Dtls12CipherSuite;
@@ -16,6 +18,33 @@ use crate::{CryptoError, CryptoOperation};
 /// AES-GCM cipher implementation using aws-lc-rs.
 struct AesGcm {
     key: LessSafeKey,
+}
+
+struct RecordNumberKey(HeaderProtectionKey);
+
+impl RecordNumberKey {
+    fn create(
+        algorithm: &'static aws_quic::Algorithm,
+        key: &[u8],
+    ) -> Result<Option<Box<dyn RecordNumberCipher>>, CryptoError> {
+        let key = HeaderProtectionKey::new(algorithm, key)
+            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::CreateCipher))?;
+        Ok(Some(Box::new(Self(key))))
+    }
+}
+
+impl RecordNumberCipher for RecordNumberKey {
+    fn mask(&self, sample: &[u8; 16]) -> [u8; 2] {
+        // unwrap: sample has the required 16-byte length.
+        let mask = self.0.new_mask(sample).unwrap();
+        [mask[0], mask[1]]
+    }
+}
+
+impl std::fmt::Debug for RecordNumberKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordNumberKey").finish_non_exhaustive()
+    }
 }
 
 impl std::fmt::Debug for AesGcm {
@@ -368,6 +397,13 @@ impl SupportedDtls13CipherSuite for Tls13Aes128GcmSha256 {
     fn encrypt_sn(&self, sn_key: &[u8], sample: &[u8; 16]) -> [u8; 16] {
         aes_ecb_encrypt(&AES_128, sn_key, sample)
     }
+
+    fn create_record_number_cipher(
+        &self,
+        sn_key: &[u8],
+    ) -> Result<Option<Box<dyn RecordNumberCipher>>, CryptoError> {
+        RecordNumberKey::create(&aws_quic::AES_128, sn_key)
+    }
 }
 
 /// TLS_AES_256_GCM_SHA384 cipher suite (TLS 1.3 / DTLS 1.3).
@@ -401,6 +437,13 @@ impl SupportedDtls13CipherSuite for Tls13Aes256GcmSha384 {
 
     fn encrypt_sn(&self, sn_key: &[u8], sample: &[u8; 16]) -> [u8; 16] {
         aes_ecb_encrypt(&AES_256, sn_key, sample)
+    }
+
+    fn create_record_number_cipher(
+        &self,
+        sn_key: &[u8],
+    ) -> Result<Option<Box<dyn RecordNumberCipher>>, CryptoError> {
+        RecordNumberKey::create(&aws_quic::AES_256, sn_key)
     }
 }
 
@@ -445,6 +488,13 @@ impl SupportedDtls13CipherSuite for Tls13ChaCha20Poly1305Sha256 {
         out[..5].copy_from_slice(&mask);
         out
     }
+
+    fn create_record_number_cipher(
+        &self,
+        sn_key: &[u8],
+    ) -> Result<Option<Box<dyn RecordNumberCipher>>, CryptoError> {
+        RecordNumberKey::create(&aws_quic::CHACHA20, sn_key)
+    }
 }
 
 /// Static instances of supported DTLS 1.3 cipher suites.
@@ -478,6 +528,21 @@ fn aes_ecb_encrypt(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn cached_record_number_masks_match_stateless() {
+        for suite in ALL_DTLS13_CIPHER_SUITES {
+            let key = [0xA5; 32];
+            let key = &key[..suite.key_len()];
+            let cipher = suite
+                .create_record_number_cipher(key)
+                .expect("record number key")
+                .expect("cached implementation");
+            for sample in [[0; 16], [0x55; 16], [0xFF; 16]] {
+                assert_eq!(cipher.mask(&sample), suite.encrypt_sn(key, &sample)[..2]);
+            }
+        }
+    }
 
     #[test]
     fn chacha20_poly1305_key_len_validation() {

@@ -11,11 +11,12 @@ use crate::crypto::Aad;
 use crate::crypto::Cipher;
 use crate::crypto::HmacProvider;
 use crate::crypto::Nonce;
+use crate::crypto::RecordNumberCipher;
 use crate::crypto::SigningKey;
 use crate::crypto::SupportedDtls13CipherSuite;
 use crate::crypto::SupportedKxGroup;
 use crate::crypto::prf_hkdf;
-use crate::dtls13::incoming::{Incoming, Record, RecordHandler};
+use crate::dtls13::incoming::{Incoming, IncomingPool, Record, RecordHandler};
 use crate::dtls13::message::Body;
 use crate::dtls13::message::ContentType;
 use crate::dtls13::message::Dtls13CipherSuite;
@@ -51,6 +52,7 @@ pub struct Engine {
 
     /// Pool of buffers
     buffers_free: BufferPool,
+    incoming_pool: IncomingPool,
 
     /// Counters for sending DTLSPlaintext during epoch 0.
     sequence_epoch_0: Sequence,
@@ -172,6 +174,22 @@ struct EpochKeys {
     iv: [u8; 12],
     traffic_secret: Buf,
     sn_key: Buf,
+    sn_cipher: Option<Box<dyn RecordNumberCipher>>,
+}
+
+impl EpochKeys {
+    fn record_number_mask(
+        &self,
+        suite: &dyn SupportedDtls13CipherSuite,
+        sample: &[u8; 16],
+    ) -> [u8; 2] {
+        if let Some(cipher) = &self.sn_cipher {
+            cipher.mask(sample)
+        } else {
+            let mask = suite.encrypt_sn(&self.sn_key, sample);
+            [mask[0], mask[1]]
+        }
+    }
 }
 
 struct RecvEpochEntry {
@@ -220,6 +238,7 @@ impl Engine {
             certificate,
             rng,
             buffers_free,
+            incoming_pool: IncomingPool::default(),
             sequence_epoch_0: Sequence::new(0),
             queue_rx: QueueRx::new(),
             queue_tx: QueueTx::new(),
@@ -560,9 +579,7 @@ impl Engine {
     }
 
     fn recycle_incoming(&mut self, incoming: Incoming) {
-        for record in incoming.into_records() {
-            self.push_buffer(record.into_buffer());
-        }
+        self.incoming_pool.recycle(incoming, &mut self.buffers_free);
     }
 
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
@@ -650,9 +667,7 @@ impl Engine {
 
             if fully_handled {
                 let incoming = self.queue_rx.pop_front().unwrap();
-                incoming
-                    .into_records()
-                    .for_each(|r| self.buffers_free.push(r.into_buffer()));
+                self.recycle_incoming(incoming);
             } else {
                 break;
             }
@@ -674,6 +689,7 @@ impl Engine {
             .expect("queue front checked above");
         let len = p.len();
         buf[..len].copy_from_slice(&p);
+        self.buffers_free.push(p);
 
         PollOutput::Data(&buf[..len])
     }
@@ -1086,11 +1102,6 @@ impl Engine {
 
         let aad = Aad::new_dtls13(&header_buf);
 
-        // Save sn_key before losing mutable borrow of keys
-        let mut sn_key = [0u8; 32];
-        let sn_key_len = keys.sn_key.len();
-        sn_key[..sn_key_len].copy_from_slice(&keys.sn_key);
-
         // Encrypt in place (appends tag)
         keys.cipher
             .encrypt(&mut fragment, aad, nonce)
@@ -1102,9 +1113,9 @@ impl Engine {
         let sn_mask = if fragment.len() >= 16 {
             // unwrap: we checked length >= 16
             let ciphertext_sample: [u8; 16] = fragment[..16].try_into().unwrap();
-            suite.encrypt_sn(&sn_key[..sn_key_len], &ciphertext_sample)
+            keys.record_number_mask(suite, &ciphertext_sample)
         } else {
-            [0u8; 16] // degenerate case: no masking if ciphertext too short
+            [0u8; 2] // degenerate case: no masking if ciphertext too short
         };
 
         // Unified header: flags(1) + seq(2) + length(2) = 5 bytes
@@ -2094,6 +2105,9 @@ impl Engine {
         .map_err(Error::CryptoError)?;
 
         let cipher = suite.create_cipher(&key).map_err(Error::CryptoError)?;
+        let sn_cipher = suite
+            .create_record_number_cipher(&sn_key)
+            .map_err(Error::CryptoError)?;
 
         let mut iv = [0u8; 12];
         iv.copy_from_slice(&iv_buf);
@@ -2105,6 +2119,7 @@ impl Engine {
             iv,
             traffic_secret: secret,
             sn_key,
+            sn_cipher,
         })
     }
 
@@ -2421,6 +2436,10 @@ fn reconstruct_sequence(partial: u64, expected: u64, bits: u32) -> u64 {
 // =========================================================================
 
 impl RecordHandler for Engine {
+    fn incoming_pool(&mut self) -> &mut IncomingPool {
+        &mut self.incoming_pool
+    }
+
     fn pop_buffer(&mut self) -> Buf {
         Engine::pop_buffer(self)
     }
@@ -2666,21 +2685,20 @@ impl RecordHandler for Engine {
         seq_bytes: &mut [u8],
         ciphertext_sample: &[u8; 16],
     ) {
-        // Find the sn_key for this epoch
-        let sn_key = if epoch == 2 {
-            self.hs_recv_keys.as_ref().map(|k| &k.sn_key)
+        let keys = if epoch == 2 {
+            self.hs_recv_keys.as_ref()
         } else {
             self.app_recv_keys
                 .iter()
                 .find(|e| e.epoch == epoch)
-                .map(|e| &e.keys.sn_key)
+                .map(|e| &e.keys)
         };
 
-        let Some(sn_key) = sn_key else {
+        let Some(keys) = keys else {
             return; // No keys yet, leave seq bytes as-is
         };
 
-        let mask = self.suite_provider().encrypt_sn(sn_key, ciphertext_sample);
+        let mask = keys.record_number_mask(self.suite_provider(), ciphertext_sample);
         for (i, byte) in seq_bytes.iter_mut().enumerate() {
             *byte ^= mask[i];
         }
@@ -2741,9 +2759,14 @@ mod tests {
     #[derive(Default)]
     struct PassthroughRecordHandler {
         buffers: BufferPool,
+        incoming_pool: IncomingPool,
     }
 
     impl RecordHandler for PassthroughRecordHandler {
+        fn incoming_pool(&mut self) -> &mut IncomingPool {
+            &mut self.incoming_pool
+        }
+
         fn pop_buffer(&mut self) -> Buf {
             self.buffers.pop()
         }
