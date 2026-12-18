@@ -596,6 +596,8 @@ fn configured_rto_jitter_and_exact_retry_counts_apply_to_every_role() {
         Duration::from_nanos(1),
         Duration::from_micros(80),
         Duration::from_millis(20),
+        Duration::from_millis(300),
+        Duration::from_secs(1),
     ] {
         for retries in [0, 1, 3] {
             let config = Arc::new(
@@ -649,6 +651,122 @@ fn configured_rto_jitter_and_exact_retry_counts_apply_to_every_role() {
             }
         }
     }
+}
+
+#[test]
+fn tight_mtu_handshakes_with_loss() {
+    let certificate = generate_self_signed_certificate().expect("certificate");
+    for version in [Version::Dtls12, Version::Dtls13] {
+        for rto_ms in [1000, 300] {
+            for loss_percent in [0, 10, 20] {
+                let mut elapsed = Vec::new();
+                for seed in 42..62 {
+                    let config = Arc::new(
+                        Config::builder()
+                            .kx_groups(&[NamedGroup::X25519])
+                            .use_server_cookie(false)
+                            .mtu(576)
+                            .dangerously_set_rng_seed(seed)
+                            .flight_start_rto(Duration::from_millis(rto_ms))
+                            .build()
+                            .expect("loss configuration"),
+                    );
+                    elapsed.push(impaired_handshake(
+                        version,
+                        config,
+                        &certificate,
+                        seed,
+                        loss_percent,
+                    ));
+                }
+                elapsed.sort();
+                println!(
+                    "{version:?} mtu=576 rto={rto_ms}ms loss={loss_percent}% \
+                     pass=20/20 p50={:?} p95={:?}",
+                    elapsed[9], elapsed[18]
+                );
+            }
+        }
+    }
+}
+
+fn impaired_handshake(
+    version: Version,
+    config: Arc<Config>,
+    certificate: &DtlsCertificate,
+    mut seed: u64,
+    loss_percent: u64,
+) -> Duration {
+    let base = Instant::now();
+    let mut now = base;
+    let mut client = version.endpoint(config.clone(), certificate.clone(), now);
+    let mut server = version.endpoint(config, certificate.clone(), now);
+    client.set_active(true);
+    server.set_active(false);
+    let mut connected = [false; 2];
+    let mut deadlines = [base; 2];
+    let mut in_flight = Vec::new();
+    let mut delivery: Option<(usize, Vec<u8>)> = None;
+    let mut buffer = [0; 2048];
+    for _ in 0..2000 {
+        for (side, endpoint) in [&mut client, &mut server].into_iter().enumerate() {
+            for mutation in 0..2 {
+                if mutation == 0 {
+                    endpoint.handle_timeout(now).expect("handshake timeout");
+                } else if delivery.as_ref().is_some_and(|(target, _)| *target == side) {
+                    let (_, packet) = delivery.take().expect("delivery target checked");
+                    endpoint.handle_packet(&packet).expect("deliver datagram");
+                } else {
+                    continue;
+                }
+                for poll in 0..100 {
+                    match endpoint.poll_output(&mut buffer) {
+                        Output::Packet(packet) => {
+                            assert!(packet.len() <= 576);
+                            seed ^= seed << 13;
+                            seed ^= seed >> 7;
+                            seed ^= seed << 17;
+                            if seed % 100 >= loss_percent {
+                                in_flight.push((
+                                    now + Duration::from_millis(25),
+                                    side,
+                                    packet.to_vec(),
+                                ));
+                            }
+                        }
+                        Output::Connected => connected[side] = true,
+                        Output::Timeout(at) => {
+                            deadlines[side] = at;
+                            break;
+                        }
+                        Output::BufferTooSmall { .. } => panic!("unexpected short output buffer"),
+                        _ => {}
+                    }
+                    assert!(poll < 99, "polling did not reach Timeout");
+                }
+            }
+        }
+        if connected.iter().all(|connected| *connected) {
+            return now.duration_since(base);
+        }
+        let next_packet = in_flight
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (at, _, _))| *at)
+            .map(|(index, (at, _, _))| (index, *at));
+        let next_timeout = deadlines[0].min(deadlines[1]);
+        if let Some((index, at)) = next_packet
+            && at <= next_timeout
+        {
+            now = at;
+            let (_, sender, packet) = in_flight.remove(index);
+            delivery = Some((1 - sender, packet));
+        } else {
+            assert!(next_timeout > now, "same-instant timer loop");
+            now = next_timeout;
+        }
+    }
+    panic!("{version:?}: handshake did not finish, loss={loss_percent}%, seed={seed}");
 }
 
 #[test]

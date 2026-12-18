@@ -399,6 +399,11 @@ impl ConfigBuilder {
     /// on overflow. Also governs DTLS 1.3 KeyUpdate flights.
     ///
     /// Defaults to 1 second. Must be nonzero and at most ten years (3650 days).
+    /// Applications on a known low-latency path can opt into a shorter interval,
+    /// for example `Duration::from_millis(300)`. The default follows RFC 9147
+    /// section 5.8.2 and RFC 6347 section 4.2.4.1.
+    /// Shorter intervals also shorten the total retry window; consider
+    /// [`flight_retries`](Self::flight_retries) when tuning for packet loss.
     pub fn flight_start_rto(mut self, rto: Duration) -> Self {
         self.flight_start_rto = rto;
         self
@@ -407,7 +412,9 @@ impl ConfigBuilder {
     /// Set the max number of retries per flight.
     ///
     /// Excludes the initial transmission: zero disables retransmissions.
-    /// Timer-driven and duplicate-triggered retransmissions share this budget.
+    /// Timer-driven, duplicate-triggered, and DTLS 1.3 partial-ACK-triggered
+    /// retransmissions share this budget. At most one partial-ACK-triggered
+    /// retry is sent per flight; subsequent recovery uses the flight timer.
     /// Once the handshake has completed locally, the final flight is still
     /// resent in answer to the peer's retransmitted final flight, as
     /// RFC 6347 §4.2.4 requires. Also governs DTLS 1.3 KeyUpdate flights.

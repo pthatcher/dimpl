@@ -2115,6 +2115,8 @@ fn handshake_ack_gap_does_not_busy_loop() {
         Arc::new(
             Config::builder()
                 .mtu(220)
+                .kx_groups(&[dimpl::NamedGroup::X25519])
+                .use_server_cookie(false)
                 .dangerously_set_rng_seed(seed)
                 .build()
                 .unwrap(),
@@ -2141,12 +2143,13 @@ fn handshake_ack_gap_does_not_busy_loop() {
     let mut server_sent = 0usize;
     let mut same_instant_wakes = 0usize;
     let mut connected = false;
+    let mut server_connected = false;
     let mut client_timeout = t0;
     let mut server_timeout = t0;
-    // Datagram 0 is HelloRetryRequest; drop a middle flight datagram once.
-    let drop_index = 2usize;
+    // Keep ServerHello but lose a middle protected record.
+    let drop_index = 1usize;
 
-    while now < t0 + Duration::from_secs(10) {
+    while now < t0 + Duration::from_millis(500) {
         if client_timeout <= now && client.handle_timeout(now).is_err() {
             break;
         }
@@ -2175,6 +2178,7 @@ fn handshake_ack_gap_does_not_busy_loop() {
                         server_timeout = t;
                         break;
                     }
+                    Output::Connected => server_connected = true,
                     _ => {}
                 }
             }
@@ -2194,7 +2198,7 @@ fn handshake_ack_gap_does_not_busy_loop() {
             }
         }
 
-        if connected {
+        if connected && server_connected {
             break;
         }
 
@@ -2213,7 +2217,7 @@ fn handshake_ack_gap_does_not_busy_loop() {
     }
 
     assert!(
-        connected,
-        "handshake should complete after retransmission without spinning"
+        connected && server_connected,
+        "both peers should connect through selective recovery before the initial RTO, without spinning"
     );
 }
